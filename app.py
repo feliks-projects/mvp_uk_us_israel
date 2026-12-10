@@ -1,4 +1,4 @@
-"""Local-first appointment platform. Standard library only."""
+"""Velora: local SQLite or serverless PostgreSQL."""
 import os, json, sqlite3, secrets, hashlib, hmac, re, time, threading, csv, io, logging
 from pathlib import Path
 from datetime import datetime, date, timedelta, timezone
@@ -7,12 +7,17 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 from http.cookies import SimpleCookie
+from email.message import Message
+from http import HTTPStatus
+import postgres_db
 from decimal import Decimal, InvalidOperation
 
 ROOT=Path(__file__).resolve().parent
 DB=Path(os.environ.get('VELORA_DB',ROOT/'data'/'velora.sqlite3'))
-BASE=os.environ.get('VELORA_BASE_URL','http://127.0.0.1:'+os.environ.get('VELORA_PORT','8000')).rstrip('/')
-SECURE=os.environ.get('VELORA_SECURE_COOKIE','0')=='1'
+CLOUD=os.environ.get('VERCEL')=='1'
+DATABASE_URL=os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+BASE=os.environ.get('VELORA_BASE_URL', ('https://'+os.environ.get('VERCEL_URL','')) if CLOUD else 'http://127.0.0.1:'+os.environ.get('VELORA_PORT','8000')).rstrip('/')
+SECURE=CLOUD or os.environ.get('VELORA_SECURE_COOKIE','0')=='1'
 TEST_PAY=os.environ.get('VELORA_TEST_PAYMENTS','1')=='1'
 STATUSES=['pending','confirmed','completed','cancelled','no-show']
 CURRENCIES=['USD','EUR','GBP','ILS','CAD','AUD','CHF','SEK','NOK','DKK','PLN']
@@ -27,15 +32,27 @@ def password(p):
 def verify(p,s):
  salt,val=s.split(':'); return hmac.compare_digest(val,hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex())
 def connect():
+ if DATABASE_URL: return postgres_db.connect(DATABASE_URL)
+ if CLOUD: raise Error('Database not configured. Set DATABASE_URL in Vercel.',503)
  c=sqlite3.connect(DB,timeout=10,isolation_level=None); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 @contextmanager
-def tx():
+def tx(write=True):
  c=connect()
  try:
-  c.execute('BEGIN IMMEDIATE'); yield c; c.commit()
+  if DATABASE_URL:
+   if write: postgres_db.lock(c)
+  else: c.execute('BEGIN IMMEDIATE')
+  yield c; c.commit()
  except: c.rollback(); raise
  finally: c.close()
 def init():
+ if DATABASE_URL:
+  c=connect()
+  try: postgres_db.migrate(c,ROOT); c.commit()
+  except: c.rollback(); raise
+  finally: c.close()
+  return
+ if CLOUD: raise Error('Database not configured. Set DATABASE_URL in Vercel.',503)
  DB.parent.mkdir(parents=True,exist_ok=True)
  c=connect(); c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE IF NOT EXISTS migrations(version TEXT PRIMARY KEY)')
  for p in sorted((ROOT/'migrations').glob('*.sql')):
@@ -107,7 +124,7 @@ def service(c,a,id,active=False): return one(c,'SELECT * FROM services WHERE acc
 def slots(c,p,s,d,exclude=0):
  z=zone(p['zone']); today=datetime.now(z).date(); dt=day(d)
  if dt<today or dt>today+timedelta(days=180): return []
- dur=(s['duration']+s['buffer'])*60; result=[]
+ dur=(s['duration']+s['buffer'])*60; candidates=[]
  midnight=datetime.combine(dt,datetime.min.time())
  # Generate on wall-clock grid; skip ambiguous/nonexistent times, require entire service within interval.
  for interval in p['hours'][str(dt.weekday())]:
@@ -118,9 +135,11 @@ def slots(c,p,s,d,exclude=0):
     start=localdt((midnight+timedelta(minutes=m)).isoformat(),z); end=localdt((midnight+timedelta(minutes=m+dur//60)).isoformat(),z)
    except Error: continue
    if start<=now() or end-start!=dur: continue
-   if c.execute("SELECT 1 FROM appointments WHERE account=? AND id<>? AND status<>'cancelled' AND start<? AND end>? UNION ALL SELECT 1 FROM blocks WHERE account=? AND start<? AND end>? LIMIT 1",(p['id'],exclude,end,start,p['id'],end,start)).fetchone(): continue
-   result.append({'start':start,'label':f'{m//60:02}:{m%60:02}'})
- return result
+   candidates.append((start,end,f'{m//60:02}:{m%60:02}'))
+ if not candidates: return []
+ lo=min(x[0] for x in candidates); hi=max(x[1] for x in candidates)
+ occupied=rows(c,"SELECT start,end FROM appointments WHERE account=? AND id<>? AND status<>'cancelled' AND start<? AND end>? UNION ALL SELECT start,end FROM blocks WHERE account=? AND start<? AND end>?",(p['id'],exclude,hi,lo,p['id'],hi,lo))
+ return [{'start':start,'label':label} for start,end,label in candidates if not any(r['start']<end and r['end']>start for r in occupied)]
 def checkslot(c,p,s,start,exclude=0):
  d=datetime.fromtimestamp(start,zone(p['zone'])).date().isoformat()
  if start not in {i['start'] for i in slots(c,p,s,d,exclude)}: raise Error('This time is no longer available. Choose another.',409)
@@ -155,23 +174,55 @@ def original_service(c,ap):
 def public_ap(ap,p):
  return {k:ap[k] for k in ['service','service_name','start','end','price','currency','status','token','deposit','payment_status','test_paid']}|{'business':p['business'],'zone':p['zone'],'policy':p['policy'],'notice':p['notice'],'can_change':ap['status'] in ['pending','confirmed'] and ap['start']-now()>=p['notice']*3600,'slug':p['slug'],'test_payments':TEST_PAY}
 
+def reminder_batch(c):
+ expire(c)
+ for r in rows(c,"SELECT id,account FROM appointments WHERE status='confirmed' AND reminded=0 AND start>? AND start<=?",(now(),now()+86400)):
+  ap=appointment(c,r['account'],r['id']); message(c,ap,'Appointment reminder'); c.execute('UPDATE appointments SET reminded=1 WHERE id=?',(r['id'],))
+
 def reminders():
  while True:
   try:
    with tx() as c:
-    expire(c)
-    for r in rows(c,"SELECT id,account FROM appointments WHERE status='confirmed' AND reminded=0 AND start>? AND start<=?",(now(),now()+86400)):
-     ap=appointment(c,r['account'],r['id']); message(c,ap,'Appointment reminder'); c.execute('UPDATE appointments SET reminded=1 WHERE id=?',(r['id'],))
+    reminder_batch(c)
   except Exception: logging.exception('Reminder worker')
   time.sleep(60)
 
 RATE={}; LOCK=threading.Lock()
 def limit(ip,key,maxcount):
+ if DATABASE_URL:
+  c=connect()
+  try:
+   bucket=now()//60
+   r=c.raw.execute('INSERT INTO rate_limits(ip,kind,bucket,hits) VALUES(%s,%s,%s,1) ON CONFLICT(ip,kind,bucket) DO UPDATE SET hits=rate_limits.hits+1 RETURNING hits',(digest(ip),key,bucket)).fetchone()
+   c.commit()
+   if r['hits']>maxcount: raise Error('Too many requests. Try again shortly.',429)
+  finally: c.close()
+  return
  with LOCK:
   t=now(); bucket=t//60
   if len(RATE)>10000: RATE.clear()
   k=(ip,key,bucket); RATE[k]=RATE.get(k,0)+1
   if RATE[k]>maxcount: raise Error('Too many requests. Try again shortly.',429)
+
+DASHBOARD_QUERIES={
+ 'services': 'SELECT * FROM services WHERE account=? ORDER BY id DESC',
+ 'appointments': 'SELECT ap.id,ap.customer customer_id,ap.service,ap.service_name,ap.start,ap.end,ap.price,ap.currency,ap.status,ap.source,ap.attribution,ap.deposit,ap.payment_status,ap.test_paid,ap.paid,co.name customer_name,co.email customer_email,co.phone customer_phone FROM appointments ap LEFT JOIN customers co ON co.id=ap.customer WHERE ap.account=? ORDER BY ap.start DESC',
+ 'customers': "SELECT co.*, (SELECT count(*) FROM appointments WHERE customer=co.id AND status='completed') visits,(SELECT count(*) FROM appointments WHERE customer=co.id AND status='cancelled') cancellations,(SELECT count(*) FROM appointments WHERE customer=co.id AND status='no-show') no_shows FROM customers co WHERE co.account=? ORDER BY co.name",
+ 'sources': 'SELECT * FROM sources WHERE account=? ORDER BY id',
+ 'blocks': 'SELECT * FROM blocks WHERE account=? ORDER BY start',
+}
+def dashboard_list(c,a,name): return rows(c,DASHBOARD_QUERIES[name],(a,))
+
+def dashboard_snapshot(c,a):
+ if not DATABASE_URL: return {'profile':profile(c,a),**{name:dashboard_list(c,a,name) for name in DASHBOARD_QUERIES}}
+ # Single statement: one network round trip and a consistent PostgreSQL snapshot.
+ parts=["'profile',(SELECT to_jsonb(p)-'password' FROM accounts p WHERE p.id=?)"]
+ for name,query in DASHBOARD_QUERIES.items():
+  parts.append(f"'{name}',(SELECT COALESCE(jsonb_agg(to_jsonb(d)), '[]'::jsonb) FROM ({query}) d)")
+ result=c.execute('SELECT jsonb_build_object('+','.join(parts)+') AS snapshot',(a,)*(len(DASHBOARD_QUERIES)+1)).fetchone()['snapshot']
+ if result['profile'] is None: raise Error('Please sign in',401)
+ result['profile']['hours']=json.loads(result['profile']['hours'])
+ return result
 
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,fmt,*args): pass # avoid logging booking tokens or personal data
@@ -181,10 +232,14 @@ class Handler(BaseHTTPRequestHandler):
   if cookie is not None: self.send_header('Set-Cookie',f'velora={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={1209600 if cookie else 0}'+('; Secure' if SECURE else ''))
   if extra:
    for k,v in extra.items(): self.send_header(k,v)
+  if hasattr(self,'timings'):
+   self.timings['total']=(time.perf_counter()-self.request_started)*1000
+   self.send_header('Server-Timing', ', '.join(f'{k};dur={v:.1f}' for k,v in self.timings.items()))
   self.end_headers(); self.wfile.write(data)
- def do_GET(self): self.handle_request(False)
- def do_POST(self): self.handle_request(True)
- def handle_request(self,post):
+ def do_GET(self): self.dispatch_request(False)
+ def do_POST(self): self.dispatch_request(True)
+ def dispatch_request(self,post):
+  self.request_started=time.perf_counter(); self.timings={}
   try:
    u=urlparse(self.path); path=u.path; q={k:v[0] for k,v in parse_qs(u.query).items()}; d={}
    if not path.startswith('/api/'):
@@ -193,23 +248,59 @@ class Handler(BaseHTTPRequestHandler):
     if path in files: f,ct=files[path]; return self.send(200,(ROOT/'static'/f).read_bytes(),ct)
     if path=='/' or re.fullmatch(r'/(?:b|manage|reset)/[A-Za-z0-9_-]+',path): return self.send(200,(ROOT/'static'/'index.html').read_bytes(),'text/html; charset=utf-8')
     raise Error('Not found',404)
+   if path=='/api/health' and not post:
+    ensure_init()
+    with tx(write=False) as c: c.execute('SELECT 1').fetchone()
+    return self.send(200,{'ok':True,'database':'postgresql' if DATABASE_URL else 'sqlite','version':'0.3.0'})
+   if path=='/api/cron' and not post:
+    secret=os.environ.get('CRON_SECRET','')
+    if not secret or not hmac.compare_digest(self.headers.get('Authorization',''),'Bearer '+secret): raise Error('Unauthorized',401)
+    ensure_init()
+    with tx() as c:
+     reminder_batch(c)
+     if DATABASE_URL: c.execute('DELETE FROM rate_limits WHERE bucket<?',(now()//60-1440,))
+    return self.send(200,{'ok':True})
+   t0=time.perf_counter(); ensure_init() if CLOUD or DATABASE_URL else None
+   self.timings['init']=(time.perf_counter()-t0)*1000
    if post:
-    if self.headers.get('Origin') not in (None,BASE): raise Error('Invalid request origin',403)
+    origins={None,BASE}
+    if CLOUD and os.environ.get('VERCEL_URL'): origins.add('https://'+os.environ['VERCEL_URL'])
+    if self.headers.get('Origin') not in origins: raise Error('Invalid request origin',403)
     if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Error('Expected JSON',415)
     n=int(self.headers.get('Content-Length','0'))
     if not 0<n<=65536: raise Error('Invalid request size',413)
     d=json.loads(self.rfile.read(n));
     if not isinstance(d,dict): raise Error('Expected an object')
-   limit(self.client_address[0], 'auth' if path.startswith('/api/auth/') else 'write' if post else 'read', 15 if path.startswith('/api/auth/') else 90 if post else 300)
+   ip=self.headers.get('X-Vercel-Forwarded-For',self.client_address[0]).split(',')[0].strip() if CLOUD else self.client_address[0]
+   rate_key='auth' if path.startswith('/api/auth/') else 'write' if post else 'read'
+   # Keep rate-limit transactions independent, but reuse their connections.
+   t0=time.perf_counter(); limit(ip,rate_key,15 if rate_key=='auth' else 90 if post else 300)
+   self.timings['rate']=(time.perf_counter()-t0)*1000
    cookie=SimpleCookie(self.headers.get('Cookie','')); t=cookie['velora'].value if 'velora' in cookie else ''
-   with tx() as c:
-    expire(c); user=c.execute('SELECT account FROM sessions WHERE token=? AND expires>?',(digest(t),now())).fetchone(); a=user['account'] if user else None
+   # Reads no longer queue behind the global booking lock. Expired holds
+   # still receive their existing status transition before they are displayed.
+   write=post
+   t0=time.perf_counter()
+   with tx(write=write) as c:
+    self.timings['db_acquire']=(time.perf_counter()-t0)*1000; t0=time.perf_counter()
+    if write:
+     expire(c)
+     user=c.execute('SELECT account FROM sessions WHERE token=? AND expires>?',(digest(t),now())).fetchone(); a=user['account'] if user else None
+    else:
+     user=c.execute("SELECT (SELECT account FROM sessions WHERE token=? AND expires>?) AS account, EXISTS(SELECT 1 FROM appointments WHERE status='pending' AND hold_until IS NOT NULL AND hold_until<=?) AS expired",(digest(t),now(),now())).fetchone(); a=user['account']
+     if user['expired']:
+      if DATABASE_URL: postgres_db.lock(c)
+      expire(c)
     result, newcookie, ct, extra=self.route(c,path,q,d,post,a,t)
+   self.timings['db_work']=(time.perf_counter()-t0)*1000
+   if DATABASE_URL: self.timings['sql']=c.query_ms
    self.send(200,result,ct,newcookie,extra)
   except Error as e: self.send(e.status,{'error':str(e)})
   except (ValueError,TypeError,KeyError,OverflowError): self.send(400,{'error':'Invalid request'})
   except sqlite3.IntegrityError: self.send(409,{'error':'This record already exists or is in use'})
-  except Exception: logging.exception('Request failed'); self.send(500,{'error':'Unexpected server error'})
+  except Exception as e:
+   if DATABASE_URL and is_pg_integrity(e): return self.send(409,{'error':'This record already exists or is in use'})
+   logging.exception('Request failed'); self.send(500,{'error':'Unexpected server error'})
  def route(self,c,path,q,d,post,a,t):
   def ok(x=None,cookie=None): return (x if x is not None else {'ok':True},cookie,'application/json; charset=utf-8',None)
   if path=='/api/auth/register' and post:
@@ -252,6 +343,10 @@ class Handler(BaseHTTPRequestHandler):
      s=original_service(c,ap); start=num(d,'start',1,4102444800); checkslot(c,p,s,start,ap['id']); c.execute('UPDATE appointments SET start=?,end=?,reminded=0 WHERE id=?',(start,start+(s['duration']+s['buffer'])*60,ap['id']))
     ap=appointment(c,r['account'],r['id']); message(c,ap,'Booking cancelled' if action=='cancel' else 'Booking rescheduled'); return ok(public_ap(ap,p))
   if not a: raise Error('Please sign in',401)
+  if not post and path=='/api/dashboard':
+   return ok(dashboard_snapshot(c,a))
+  if not post and path.removeprefix('/api/') in DASHBOARD_QUERIES:
+   return ok(dashboard_list(c,a,path.removeprefix('/api/')))
   p=profile(c,a)
   if path=='/api/me' and not post: return ok(p)
   if path=='/api/profile' and post:
@@ -262,25 +357,21 @@ class Handler(BaseHTTPRequestHandler):
    if mode!='none' and (not TEST_PAY or amount<=0): raise Error('Enter a positive test deposit amount')
    c.execute('UPDATE accounts SET business=?,professional=?,contact=?,currency=?,zone=?,locale=?,hours=?,policy=?,notice=?,deposit_mode=?,deposit_amount=? WHERE id=?',(txt(d,'business',120),txt(d,'professional',120),txt(d,'contact',200,False),curr,z,locale,validate_hours(d['hours']),txt(d,'policy',2000),num(d,'notice',0,720),mode,amount,a)); return ok(profile(c,a))
   if path=='/api/services':
-   if not post: return ok(rows(c,'SELECT * FROM services WHERE account=? ORDER BY id DESC',(a,)))
    v=(txt(d,'name',120),txt(d,'description',1000,False),money(d,'price'),num(d,'duration',5,720),num(d,'buffer',0,180,0),num(d,'active',0,1,1))
    if d.get('id'): service(c,a,num(d,'id',1,2**31-1)); c.execute('UPDATE services SET name=?,description=?,price=?,duration=?,buffer=?,active=? WHERE account=? AND id=?',v+(a,d['id']))
    else: c.execute('INSERT INTO services(name,description,price,duration,buffer,active,account) VALUES(?,?,?,?,?,?,?)',v+(a,))
    return ok()
   if path=='/api/blocks':
-   if not post: return ok(rows(c,'SELECT * FROM blocks WHERE account=? ORDER BY start',(a,)))
    if d.get('delete'): c.execute('DELETE FROM blocks WHERE account=? AND id=?',(a,num(d,'delete',1,2**31-1))); return ok()
    start=localdt(txt(d,'start'),zone(p['zone'])); end=localdt(txt(d,'end'),zone(p['zone']))
    if end<=start: raise Error('End must be after start')
    if c.execute("SELECT 1 FROM appointments WHERE account=? AND status IN ('pending','confirmed') AND start<? AND end>?",(a,end,start)).fetchone(): raise Error('An existing booking overlaps this block',409)
    c.execute('INSERT INTO blocks(account,start,end,label) VALUES(?,?,?,?)',(a,start,end,txt(d,'label',120))); return ok()
   if path=='/api/sources':
-   if not post: return ok(rows(c,'SELECT * FROM sources WHERE account=? ORDER BY id',(a,)))
    name=txt(d,'name',100); c.execute('INSERT INTO sources(account,name,code) VALUES(?,?,?)',(a,name,tok()[:16])); return ok()
   if path=='/api/slots' and not post:
    exclude=num(q,'appointment',0,2**31-1,0); s=original_service(c,appointment(c,a,exclude)) if exclude else service(c,a,num(q,'service',1,2**31-1),True); return ok(slots(c,p,s,q.get('date',''),exclude))
   if path=='/api/appointments':
-   if not post: return ok(rows(c,'SELECT ap.id,ap.service,ap.service_name,ap.start,ap.end,ap.price,ap.currency,ap.status,ap.source,ap.attribution,ap.deposit,ap.payment_status,ap.test_paid,ap.paid,co.name customer_name,co.email customer_email,co.phone customer_phone FROM appointments ap LEFT JOIN customers co ON co.id=ap.customer WHERE ap.account=? ORDER BY ap.start DESC',(a,)))
    if not d.get('id'): return ok({'id':booking(c,p,d,True)['id']})
    ap=appointment(c,a,num(d,'id',1,2**31-1)); action=txt(d,'action',30)
    if action=='status':
@@ -297,18 +388,19 @@ class Handler(BaseHTTPRequestHandler):
    else: raise Error('Unknown action')
    return ok()
   if path=='/api/customers':
-   if not post: return ok(rows(c,"SELECT co.*, (SELECT count(*) FROM appointments WHERE customer=co.id AND status='completed') visits,(SELECT count(*) FROM appointments WHERE customer=co.id AND status='cancelled') cancellations,(SELECT count(*) FROM appointments WHERE customer=co.id AND status='no-show') no_shows FROM customers co WHERE co.account=? ORDER BY co.name",(a,)))
    id=num(d,'id',1,2**31-1); cust=one(c,'SELECT * FROM customers WHERE account=? AND id=?',(a,id))
    if d.get('delete'):
     for ap in rows(c,'SELECT token FROM appointments WHERE account=? AND customer=?',(a,id)):
      c.execute('DELETE FROM outbox WHERE substr(body,-?)=?',(len(ap['token']),ap['token']))
-    c.execute('UPDATE appointments SET token=lower(hex(randomblob(32))) WHERE account=? AND customer=?',(a,id)); c.execute('DELETE FROM customers WHERE id=? AND account=?',(id,a))
+    for ap in rows(c,'SELECT id FROM appointments WHERE account=? AND customer=?',(a,id)):
+     c.execute('UPDATE appointments SET token=? WHERE id=?',(tok(),ap['id']))
+    c.execute('DELETE FROM customers WHERE id=? AND account=?',(id,a))
    else: c.execute('UPDATE customers SET name=?,email=?,phone=? WHERE account=? AND id=?',(txt(d,'name',120),email(d),txt(d,'phone',60,False),a,id))
    return ok()
   if path=='/api/customer-history' and not post: return ok(rows(c,'SELECT id,service_name,start,status,price,currency,source FROM appointments WHERE account=? AND customer=? ORDER BY start DESC',(a,num(q,'id',1,2**31-1))))
   if path=='/api/export' and not post:
    out=io.StringIO(); w=csv.writer(out); w.writerow(['name','email','phone','completed','cancelled','no_show'])
-   for r in rows(c,"SELECT co.name,co.email,co.phone,sum(CASE WHEN ap.status='completed' THEN 1 ELSE 0 END),sum(CASE WHEN ap.status='cancelled' THEN 1 ELSE 0 END),sum(CASE WHEN ap.status='no-show' THEN 1 ELSE 0 END) FROM customers co LEFT JOIN appointments ap ON ap.customer=co.id WHERE co.account=? GROUP BY co.id",(a,)):
+   for r in rows(c,"SELECT co.name,co.email,co.phone,sum(CASE WHEN ap.status='completed' THEN 1 ELSE 0 END) AS completed,sum(CASE WHEN ap.status='cancelled' THEN 1 ELSE 0 END) AS cancelled,sum(CASE WHEN ap.status='no-show' THEN 1 ELSE 0 END) AS no_show FROM customers co LEFT JOIN appointments ap ON ap.customer=co.id WHERE co.account=? GROUP BY co.id",(a,)):
     w.writerow([("'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v) for v in r.values()])
    return out.getvalue(),None,'text/csv; charset=utf-8',{'Content-Disposition':'attachment; filename=customers.csv'}
   if path=='/api/analytics' and not post:
@@ -323,6 +415,42 @@ class Handler(BaseHTTPRequestHandler):
     x['paid']+=r['paid']; paid+=r['paid']; x['test_paid']+=r['test_paid']
    return ok({'total':len(data),'counts':counts,'estimated':estimated,'completed':completed,'paid':paid,'sources':list(sources.values())})
   raise Error('Not found',404)
+
+_initialized=False
+_init_lock=threading.Lock()
+def ensure_init():
+ global _initialized
+ if not _initialized:
+  with _init_lock:
+   if not _initialized: init(); _initialized=True
+
+def is_pg_integrity(e):
+ try: import psycopg
+ except ImportError: return False
+ return isinstance(e,psycopg.IntegrityError)
+
+class WSGIRequest(Handler):
+ def __init__(self,environ,start_response):
+  self.path=environ.get('PATH_INFO','/')
+  if environ.get('QUERY_STRING'): self.path+='?'+environ['QUERY_STRING']
+  self.headers=Message()
+  for k,v in environ.items():
+   if k.startswith('HTTP_'): self.headers[k[5:].replace('_','-')]=v
+  for k in ('CONTENT_TYPE','CONTENT_LENGTH'):
+   if environ.get(k): self.headers[k.replace('_','-')]=environ[k]
+  self.client_address=(environ.get('REMOTE_ADDR','unknown'),0)
+  self.rfile=environ['wsgi.input']; self.wfile=io.BytesIO(); self.start_response=start_response; self.response_headers=[]
+ def send_response(self,status,message=None): self.response_status=status
+ def send_header(self,k,v): self.response_headers.append((k,v))
+ def end_headers(self): self.start_response(f'{self.response_status} {HTTPStatus(self.response_status).phrase}',self.response_headers)
+
+def app(environ,start_response):
+ request=WSGIRequest(environ,start_response)
+ method=environ.get('REQUEST_METHOD','GET')
+ if method in ('GET','POST','HEAD'):
+  request.dispatch_request(method=='POST')
+ else: request.send(405,{'error':'Method not allowed'},extra={'Allow':'GET, HEAD, POST'})
+ return [b'' if method=='HEAD' else request.wfile.getvalue()]
 
 def main():
  init(); threading.Thread(target=reminders,daemon=True).start(); host=os.environ.get('VELORA_HOST','127.0.0.1'); port=int(os.environ.get('VELORA_PORT','8000')); print(f'Velora running: {BASE}',flush=True); ThreadingHTTPServer((host,port),Handler).serve_forever()

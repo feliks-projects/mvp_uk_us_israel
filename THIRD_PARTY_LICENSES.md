@@ -14,3 +14,8 @@ No third-party frontend assets, external fonts, icon libraries, images, UI kits,
 | Chromium (optional dev-only) | https://chromium.googlesource.com/chromium/src/+/main/LICENSE — BSD-style and third-party notices | Separately installed browser, not bundled. Preserve its applicable notices if redistributing. |
 
 Python and SQLite official licensing sources were checked. Other links document optional development/system components; review the licenses of installed versions and their transitive components before redistribution. None are required to be redistributed with this archive. No trademark clearance for the temporary product name was performed.
+
+| PostgreSQL adapter | https://pypi.org/project/psycopg/3.2.13/ and https://pypi.org/project/psycopg-binary/3.2.13/ — LGPL-3.0-only | Installed as separate dependencies; not bundled in ZIP. Retain applicable license notices and comply with LGPL if redistributing binaries. |
+| PostgreSQL | https://www.postgresql.org/about/licence/ — PostgreSQL License | External database service; no server binaries bundled. |
+
+Vercel and Neon are optional hosted services with their own terms, not bundled assets. No paid services activated.

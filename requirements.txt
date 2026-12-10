@@ -1,1 +1,1 @@
-# No third-party runtime packages. Python 3.11+ standard library only.
+psycopg[binary]==3.2.13

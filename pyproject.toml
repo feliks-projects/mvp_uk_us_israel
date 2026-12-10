@@ -1,0 +1,9 @@
+[project]
+name = "velora"
+version = "0.3.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["psycopg[binary]==3.2.13"]
+[tool.vercel]
+entrypoint = "app:app"
+[tool.uv]
+package = false
